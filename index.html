@@ -1163,7 +1163,10 @@
         var size = buffer.length, rms = 0, i, v;
         for (i = 0; i < size; i++) { v = buffer[i]; rms += v * v; }
         rms = Math.sqrt(rms / size);
-        if (rms < 0.012) return null; // silêncio / ruído baixo demais
+        // AJUSTE 29/12 — sensibilidade da escuta: o sinal já chega amplificado
+        // (GainNode na entrada), então o limiar de energia pode ser bem mais
+        // baixo e a voz é captada a uma distância normal, sem encostar o celular.
+        if (rms < 0.005) return null; // silêncio / ruído baixo demais
         var minLag = Math.floor(sampleRate / 1100);
         var maxLag = Math.ceil(sampleRate / 60);
         if (maxLag >= size) maxLag = size - 1;
@@ -1179,7 +1182,7 @@
           corrs[lag] = c;
           if (c > bestCorr) bestCorr = c;
         }
-        if (bestCorr < 0.6) return null;
+        if (bestCorr < 0.5) return null;
         // menor lag com correlação quase máxima: evita erro de oitava abaixo
         var thresh = bestCorr * 0.93, bestLag = -1;
         for (var l2 = minLag; l2 <= maxLag; l2++) {
@@ -1372,7 +1375,7 @@
         } else {
           recentMidi.length = 0;
           clearCurrentNote();
-          if (totalWeight < 0.4) setStatus("Ouvindo… aproxime o celular de quem está cantando.");
+          if (totalWeight < 0.4) setStatus("Ouvindo… pode cantar, não precisa aproximar o celular.");
         }
       }
 
@@ -1388,10 +1391,24 @@
             audioCtx = new AC();
             if (audioCtx.state === "suspended") audioCtx.resume();
             var src = audioCtx.createMediaStreamSource(stream);
+            // AJUSTE 29/12 — ganho de escuta: GainNode 3× antes da análise
+            // capta a voz a uma distância normal de uso; o compressor segura
+            // os picos de quem canta alto e perto, sem clipar nem distorcer
+            // a altura detectada.
+            var inputGain = audioCtx.createGain();
+            inputGain.gain.value = 3;
+            var limiter = audioCtx.createDynamicsCompressor();
+            limiter.threshold.value = -18;
+            limiter.knee.value = 18;
+            limiter.ratio.value = 8;
+            limiter.attack.value = 0.004;
+            limiter.release.value = 0.18;
             analyser = audioCtx.createAnalyser();
-            analyser.fftSize = 2048;
+            analyser.fftSize = 4096;
             buf = new Float32Array(analyser.fftSize);
-            src.connect(analyser);
+            src.connect(inputGain);
+            inputGain.connect(limiter);
+            limiter.connect(analyser);
             listening = true;
             lastTick = 0; recentMidi = [];
             micBtn.classList.add("listening");
@@ -1554,7 +1571,9 @@
          cada quadro do microfone vira leitura na hora — agulha, cents e
          estroboscópio seguem o som enquanto a corda vibra e a tarraxa gira.
          Sem leitura congelada, sem suavização (EMA/mediana) e sem
-         confirmação de nota. Não reintroduzir nada disso. */
+         confirmação de nota. Não reintroduzir nada disso.
+         A escuta tem ganho próprio (3× + compressor) pra detecção não
+         perder a ressonância da corda durante o decaimento. */
       (function () {
         "use strict";
 
@@ -1654,7 +1673,12 @@
           var size = buffer.length, rms = 0, i, v;
           for (i = 0; i < size; i++) { v = buffer[i]; rms += v * v; }
           rms = Math.sqrt(rms / size);
-          if (rms < 0.012) return null;
+          // AJUSTE 29/12 — limiar de energia bem baixo: o sinal já chega
+          // amplificado (ganho de escuta na entrada), então a ressonância
+          // da corda, já fraquinha no decaimento, continua gerando leitura
+          // em vez de o VU congelar/apagar. Quem barra o ruído ambiente é
+          // a correlação normalizada logo abaixo, não o volume.
+          if (rms < 0.003) return null;
           var minLag = Math.floor(sampleRate / 1100);
           var maxLag = Math.ceil(sampleRate / 60);
           if (maxLag >= size) maxLag = size - 1;
@@ -1670,7 +1694,11 @@
             corrs[lag] = c;
             if (c > bestCorr) bestCorr = c;
           }
-          if (bestCorr < 0.6) return null;
+          // AJUSTE 29/12 — 0,5 em vez de 0,6: no decaimento da corda a
+          // correlação cai um pouco (a fundamental some antes dos
+          // harmônicos) e o limiar antigo soltava a nota no meio do
+          // ajuste. 0,5 ainda barra bem o ruído ambiente.
+          if (bestCorr < 0.5) return null;
           var thresh = bestCorr * 0.93, bestLag = -1;
           for (var l2 = minLag; l2 <= maxLag; l2++) {
             if (corrs[l2] >= thresh) { bestLag = l2; break; }
@@ -1680,6 +1708,12 @@
           var denom = (x1 + x3 - 2 * x2);
           var shift = denom !== 0 ? 0.5 * (x1 - x3) / denom : 0;
           return sampleRate / (bestLag + shift);
+        }
+
+        function rmsOf(buffer) {
+          var sum = 0;
+          for (var i = 0; i < buffer.length; i++) sum += buffer[i] * buffer[i];
+          return Math.sqrt(sum / buffer.length);
         }
 
         function centsBetween(freq, target) {
@@ -1747,7 +1781,7 @@
         /* ---------- Microfone e laço contínuo ---------- */
         var audioCtx = null, analyser = null, stream = null, rafId = null;
         var listening = false;
-        var buf = new Float32Array(2048);
+        var buf = new Float32Array(4096);
         var lastSignalAt = 0;
         var strobePhase = 0, lastFrameAt = 0, currentCents = 0;
 
@@ -1760,6 +1794,12 @@
           var freq = detectPitch(buf, audioCtx.sampleRate);
           if (freq && freq > 55 && freq < 1250) {
             currentCents = update(freq);
+          } else if (rmsOf(buf) >= 0.005) {
+            // AJUSTE 29/12 — a corda ainda está ressoando: se este quadro
+            // não fechou uma altura, a leitura continua valendo enquanto
+            // houver som da corda; o VU só apaga quando a ressonância
+            // morre de verdade (silêncio por 600 ms, no ramo abaixo).
+            lastSignalAt = now;
           } else if (now - lastSignalAt > 600) {
             currentCents = 0;
             if (noteBig.textContent !== "—") { showNoSignal(); setNeedle(0); }
@@ -1789,9 +1829,29 @@
               audioCtx = new AC();
               if (audioCtx.state === "suspended") audioCtx.resume();
               var src = audioCtx.createMediaStreamSource(stream);
+              // AJUSTE 29/12 — ganho de escuta na entrada (3×, com o
+              // compressor segurando os picos de quem toca forte e perto):
+              // era a falta dele que fazia o afinador perder a nota — sem
+              // ganho, a ressonância enfraquecia no decaimento e a detecção
+              // soltava a corda no meio do ajuste. Com o ganho, a cauda da
+              // nota continua forte o bastante pra agulha acompanhar a
+              // tarraxa subindo e descendo até o som acabar.
+              var inputGain = audioCtx.createGain();
+              inputGain.gain.value = 3;
+              var limiter = audioCtx.createDynamicsCompressor();
+              limiter.threshold.value = -18;
+              limiter.knee.value = 18;
+              limiter.ratio.value = 8;
+              limiter.attack.value = 0.004;
+              limiter.release.value = 0.18;
               analyser = audioCtx.createAnalyser();
-              analyser.fftSize = 2048;
-              src.connect(analyser);
+              // janela de 4096 amostras: mais ciclos da corda grave em
+              // cada quadro, então a detecção segura a nota durante todo
+              // o decaimento, sem cair no meio do ajuste.
+              analyser.fftSize = 4096;
+              src.connect(inputGain);
+              inputGain.connect(limiter);
+              limiter.connect(analyser);
               listening = true;
               lastSignalAt = 0; lastFrameAt = 0; currentCents = 0;
               ctaBtn.classList.add("listening");
